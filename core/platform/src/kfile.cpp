@@ -206,7 +206,7 @@ STUB(ext_kernel32_dll_GetFileInformationByHandle) {
     wr32(p, attrs_of(st, ""));
     put_filetimes(p + 4, p + 12, p + 20, st);
     wr32(p + 28, 0x1234); wr32(p + 32, (u32)((u64)st.st_size >> 32)); wr32(p + 36, (u32)st.st_size);
-    wr32(p + 40, 1); wr32(p + 44, (u32)(st.st_ino >> 32)); wr32(p + 48, (u32)st.st_ino);
+    wr32(p + 40, 1); wr32(p + 44, (u32)((u64)st.st_ino >> 32)); wr32(p + 48, (u32)st.st_ino);
     RET(1, 2);
 }
 

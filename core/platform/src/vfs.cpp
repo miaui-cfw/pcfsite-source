@@ -22,6 +22,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <fstream>
+#include <set>
 #include <vector>
 
 std::string g_cwd = std::string("C:\\") + JUEGO_CARPETA;
@@ -123,6 +124,36 @@ static void mkdirs_host(const std::string &p) {
 }
 #endif
 
+#if defined(RG35XX) && !defined(__EMSCRIPTEN__)
+// Borrados de la capa de escritura (whiteouts): borrar un fichero que solo está en una capa de abajo (la instalación)
+// no puede quitarlo de allí, así que se apunta en <escritura>/.borrados y deja de verse (al abrirlo, al listar la
+// carpeta) hasta que el juego lo vuelva a crear. Sin esto, PCFUTBOL borra ACTLIG.DAT al ir a un partido amistoso, el
+// fichero sigue viéndose y PCMANAG se queda leyendo COMFILE.DAT sin fin.
+static std::set<std::string> g_borr;
+static bool g_borr_ok = false;
+static std::string rel_min(const std::vector<std::string> &comps, size_t k) {
+    std::string r;
+    for (size_t i = k; i < comps.size(); i++) {
+        if (!r.empty()) r += '/';
+        for (char c : comps[i]) r += (char)std::tolower((unsigned char)c);
+    }
+    return r;
+}
+static void borr_cargar() {
+    if (g_borr_ok) return;
+    g_borr_ok = true;
+    std::ifstream f(g_escritura + "/.borrados");
+    std::string l;
+    while (std::getline(f, l)) if (!l.empty()) g_borr.insert(l);
+}
+static void borr_guardar() {   // por un fichero nuevo y un rename: nunca a medias
+    std::string fin = g_escritura + "/.borrados", tmp = fin + ".new";
+    { std::ofstream f(tmp, std::ios::trunc); for (const std::string &b : g_borr) f << b << "\n"; }
+    std::rename(tmp.c_str(), fin.c_str());
+}
+static bool borrado(const std::string &rel) { borr_cargar(); return g_borr.count(rel) != 0; }
+#endif
+
 // componentes desde `k` bajo `root`, sin distinguir mayúsculas
 static std::string host_path_in(const std::string &root, const std::vector<std::string> &comps, size_t k) {
     std::string cur = root;
@@ -167,7 +198,13 @@ std::string host_path(const std::string &winpath) {
     if (root == game_root() && capas_init()) {   // con mods: la primera capa donde esté; si no está, la de escritura
         struct stat st;
         std::vector<std::string> capas = capas_juego();
+#ifdef RG35XX
+        const bool borr = !g_escritura.empty() && borrado(rel_min(comps, k));
+#endif
         for (const std::string &capa : capas) {
+#ifdef RG35XX
+            if (borr && capa != g_escritura) continue;   // borrado: las capas de abajo no cuentan
+#endif
             std::string p = host_path_in(capa, comps, k);
             if (::stat(p.c_str(), &st) == 0) { hp = p; break; }
         }
@@ -228,6 +265,62 @@ std::string host_path_w(const std::string &winpath) {
 #endif
     return p;
 }
+
+#if defined(RG35XX) && !defined(__EMSCRIPTEN__)
+// la ruta de C:\<carpeta del juego>\… partida en componentes (desde el primero bajo la carpeta); false si es de otra
+static bool comps_juego(const std::string &winpath, std::vector<std::string> &comps) {
+    std::string w = win_abs(winpath);
+    if (w.size() <= 3 || (w[0] != 'C' && w[0] != 'c')) return false;
+    for (size_t i = 3; i < w.size();) { size_t j = w.find('\\', i); if (j == std::string::npos) j = w.size(); comps.push_back(w.substr(i, j - i)); i = j + 1; }
+    return !comps.empty() && ieq(comps[0], JUEGO_CARPETA) && capas_init() && !g_escritura.empty();
+}
+
+// int 21h 41h: borrar. Se borra de la capa de escritura y, si además está en una de abajo, se apunta como borrado.
+bool vfs_borrar(const std::string &winpath) {
+    std::vector<std::string> comps;
+    std::string p = host_path(winpath);
+    struct stat st;
+    if (::stat(p.c_str(), &st) != 0) return false;
+    if (S_ISDIR(st.st_mode)) return false;   // (como DOS: 41h no borra carpetas; un nombre vacío es la carpeta del juego)
+    if (!comps_juego(winpath, comps)) return ::unlink(p.c_str()) == 0;
+    std::string esc = host_path_in(g_escritura, comps, 1);
+    if (::stat(esc.c_str(), &st) == 0) ::unlink(esc.c_str());
+    for (const std::string &capa : capas_juego()) {
+        if (capa == g_escritura) continue;
+        if (::stat(host_path_in(capa, comps, 1).c_str(), &st) == 0) {
+            borr_cargar();
+            g_borr.insert(rel_min(comps, 1));
+            borr_guardar();
+            plog("capas: %s borrado (sigue en la instalación: apuntado en .borrados)", winpath.c_str());
+            break;
+        }
+    }
+    return true;
+}
+
+// int 21h 3Ch/5Bh: el juego ha creado el fichero: si estaba borrado, vuelve a existir (el de la capa de escritura)
+void vfs_creado(const std::string &winpath) {
+    std::vector<std::string> comps;
+    if (!comps_juego(winpath, comps)) return;
+    borr_cargar();
+    if (g_borr.erase(rel_min(comps, 1))) borr_guardar();
+}
+
+// al listar una carpeta: ¿este nombre, visto en la carpeta del host `dir` de una capa de abajo, está borrado?
+bool vfs_oculto(const std::string &dir, const std::string &nombre) {
+    if (!capas_init() || g_escritura.empty()) return false;
+    if (dir.size() >= g_escritura.size() && dir.compare(0, g_escritura.size(), g_escritura) == 0) return false;
+    for (const std::string &capa : capas_juego()) {
+        if (capa == g_escritura || dir.size() < capa.size() || dir.compare(0, capa.size(), capa) != 0) continue;
+        std::string rel = dir.substr(capa.size());
+        while (!rel.empty() && rel[0] == '/') rel.erase(0, 1);
+        std::string r;
+        for (char c : rel + (rel.empty() ? "" : "/") + nombre) r += (char)std::tolower((unsigned char)c);
+        return borrado(r);
+    }
+    return false;
+}
+#endif
 
 // Carpetas del host que forman una carpeta del juego (en el navegador, la escribible y la original)
 std::vector<std::string> host_dirs(const std::string &winpath) {

@@ -17,9 +17,9 @@ if(PCF_JUEGO STREQUAL "pcf7")
 else()
   set(PCF7_BUILD "${CMAKE_SOURCE_DIR}/build/${PCF_JUEGO}")
 endif()
-# RG35XX (consola de 32 bits con MinUI, ../../pcf4-rg35xx): el C ligero de build/<id>-rg35xx (PCF7_RG35XX=1
+# RG35XX (consola de 32 bits con MinUI, kit en ../rg35xx): el C ligero de build/<id>-rg35xx (PCF7_RG35XX=1
 # recomp/build.py), SDL2 + GLES2 con platform/rg35xx/host.cpp en lugar de main.cpp, solo lo que usan los juegos de DOS
-option(RG35XX "compilar para la RG35XX (toolchain de ../../pcf4-rg35xx)" OFF)
+option(RG35XX "compilar para la RG35XX (toolchain de ../rg35xx)" OFF)
 set(RG35XX_GEN_OPT "-O2" CACHE STRING "optimización del C traducido en la RG35XX")
 option(RG35XX_TRAZA "RG35XX: compilación de prueba (registro, PCF7_STATS, PCF7_SCRIPT…; sin ella no hay nada de eso)" OFF)
 if(RG35XX)

@@ -7,3 +7,6 @@ __pycache__/
 core/.venv
 # enlace al build del worktree principal
 core/build
+build-lanzador/
+JUEGOS/
+rg35xx/build/

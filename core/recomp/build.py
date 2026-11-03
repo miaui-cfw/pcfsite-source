@@ -342,6 +342,8 @@ def _sin(texto, quitar):
 
 def trace_entry(codes):
     """cur_fn = función en curso y anillo de las últimas 256 (reconstruye la ruta tras un fallo)."""
+    if L.LIGERO:   # RG35XX: sin anillo ni vigilancia (lo que cuesta cada llamada)
+        return
     for a in codes:
         codes[a] = codes[a].replace("{", "{cur_fn=0x%xu;fnring[fnring_i++&255]=0x%xu;if(g_watch)fn_watch(0x%xu);" % (a, a, a), 1)
 
@@ -633,7 +635,7 @@ def main():
             " u32 b=ebx,s=esi,d=edi,p=ebp; h(); ebx=b; esi=s; edi=d; ebp=p; return 1u; }\n"
             % (HOSTFN_BASE, HOSTFN_N * 16, HOSTFN_BASE)
           + "  int lo=0, hi=(int)(sizeof(FTAB)/sizeof(FTAB[0]))-1;\n"
-          + "  while(lo<=hi){ int m=(lo+hi)>>1; if(FTAB[m].a==x){ " + ("u32 p=ebp; FTAB[m].f(); ebp=p;" if J.CFG.get("dos") else "u32 b=ebx,s=esi,d=edi,p=ebp; FTAB[m].f(); ebx=b; esi=s; edi=d; ebp=p;") + " if(g_watch) icall_ret(x); return 1u; } if(FTAB[m].a<x) lo=m+1; else hi=m-1; }\n"
+          + "  while(lo<=hi){ int m=(lo+hi)>>1; if(FTAB[m].a==x){ " + ("u32 p=ebp; FTAB[m].f(); ebp=p;" if J.CFG.get("dos") else "u32 b=ebx,s=esi,d=edi,p=ebp; FTAB[m].f(); ebx=b; esi=s; edi=d; ebp=p;") + (" return 1u; }" if L.LIGERO else " if(g_watch) icall_ret(x); return 1u; }") + " if(FTAB[m].a<x) lo=m+1; else hi=m-1; }\n"
           + "  { u32 t = thunk_match(x); if (t && t != x) { g_thunk_base = x; return icall_try(t); } }\n"
           + "  return 0u; }\n"
           + "void icall(u32 x){ if(!icall_try(x)) js_missing(x); }\n"

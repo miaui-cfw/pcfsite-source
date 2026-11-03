@@ -52,6 +52,33 @@ SEG = {X86_REG_ES, X86_REG_CS, X86_REG_SS, X86_REG_DS, X86_REG_FS, X86_REG_GS}
 # registros de segmento de verdad (ver _dos_ins). Los juegos de Windows no cambian.
 import juego as _J  # noqa: E402
 DOS = bool(_J.CFG.get("dos"))
+# RG35XX (PCF7_RG35XX=1, el puerto a la consola de 32 bits): C ligero, sin el diagnóstico de la traducción (contador de
+# pasos de los bucles, avisos de registros cambiados) y con los inmediatos como constantes de C (sin mods)
+LIGERO = os.environ.get("PCF7_RG35XX") == "1"
+# RG35XX, PC Fútbol 4.0: avisos al anfitrión a la entrada de unas rutinas del juego. De la biblioteca de Dinamic
+# (platform/rg35xx/menus.cpp): la de ventana (atiende el ratón sobre los botones de la ventana [esp+4]; va con la
+# dirección de la variable de la ventana de arriba de la pila, para que el anfitrión sepa cuáles siguen abiertas: la
+# cruceta salta entre sus botones) y el editor de una línea de texto (texto [esp+4], longitud máxima [esp+12]: si llega
+# vacío, el nombre de la lista; rg_texto_fin en cada salida: mientras está abierto, L/R cambian el nombre). Del partido
+# (dos.cpp): la calibración del joystick, que mide el centro (lo ve en el centro aunque se pulse); los dos menús de
+# nombres que solo leen el teclado (cursores e Intro: el lanzador de un penalti, la lista de lanzadores), rg_lista(1)
+# al entrar y rg_lista(0) en cada salida: mientras están abiertos, la cruceta y A son esas teclas
+_GANCHOS = {
+    "pcfutbol.exe": {0x42599c: ("rg_ventana", 0x44a2d0), 0x429a70: ("rg_texto",)},
+    "pcmanag.exe": {0x446f3c: ("rg_ventana", 0x49e500), 0x44b090: ("rg_texto",), 0x45fb02: ("rg_joy_calibra",),
+                    0x45493c: ("rg_lista",), 0x454ae8: ("rg_lista",)},
+    "promanag.exe": {0x44567c: ("rg_ventana", 0x4a21e0), 0x449890: ("rg_texto",), 0x45ffe2: ("rg_joy_calibra",),
+                     0x454ddc: ("rg_lista",), 0x454f88: ("rg_lista",)},
+    "historia.exe": {0x40a1dc: ("rg_ventana", 0x4256d0)},
+}
+_GANCHO_C = {"rg_ventana": "rg_ventana(rd32(sbase[2] + esp + 4), 0x{:x}u);",
+             "rg_texto": "rg_texto(rd32(sbase[2] + esp + 4), rd32(sbase[2] + esp + 12), rd32(sbase[2] + esp));",
+             "rg_joy_calibra": "rg_joy_calibra();", "rg_lista": "rg_lista(1);"}
+GANCHOS = {a: _GANCHO_C[g[0]].format(*g[1:]) for a, g in _GANCHOS.get(os.environ.get("PCF7_TARGET", "").lower(), {}).items()} \
+    if LIGERO and _J.ID == "pcf4" else {}
+# (el editor y los menús de nombres: aviso también al salir)
+SALIDAS = {a: "rg_texto_fin();" if c.startswith("rg_texto(") else "rg_lista(0);"
+           for a, c in GANCHOS.items() if c.startswith(("rg_texto(", "rg_lista("))}
 _SREG = {X86_REG_ES: 0, X86_REG_CS: 1, X86_REG_SS: 2, X86_REG_DS: 3, X86_REG_FS: 4, X86_REG_GS: 5}
 
 CC = {"e": "ZF", "z": "ZF", "ne": "!ZF", "nz": "!ZF",
@@ -222,6 +249,8 @@ _CUR_INS = None   # la instrucción que se está traduciendo (la pone _emit)
 
 
 def _imm_vivo(op, size):
+    if LIGERO:
+        return None
     ins = _CUR_INS
     if ins is None or ins.mnemonic not in _IMM_VIVOS or not ins.imm_size or ins.imm_size > 4:
         return None
@@ -626,6 +655,8 @@ def _emit(va, insns, pe_path, head):
     out = list(head)
     if DOS:
         out.append("u32 _ret0 = g_ret_expected;")
+    if va in GANCHOS:
+        out.append(GANCHOS[va])
     _cluster = bool(head) and head[0].startswith("static void fc_")
     global _PH, _CUR_INS
     _PH = None
@@ -938,6 +969,9 @@ def _emit(va, insns, pe_path, head):
                     # epílogos compartidos de C++ que corregir
                     _r = (f" ebp=_sp; if(g_watch&&(esi!=_ss||ebx!=_sb||edi!=_sd))call_regchg(0x{ins.address:x}u,_ss,_sb,_sd);"
                           f" CALLCHK(0x{ins.address:x}u);")
+                    if LIGERO:
+                        _g = "u32 _sp=ebp; "
+                        _r = " ebp=_sp;"
                 _re = f"DOS_CALL_PRE(0x{ra:x}u); " if DOS else ""
                 if DOS:   # tras la llamada: si un ret interior «volvió» a esta dirección (pop doble), se sigue aquí;
                     _r = f" ebp=_sp; DOS_CALL_POST(0x{ra:x}u);" + _r[len(" ebp=_sp;"):]   # si a otra más arriba, se sube
@@ -1293,6 +1327,18 @@ def _emit(va, insns, pe_path, head):
         text = re.sub(r"(?<!_ret0; )\bijmp\(", "g_ret_expected = _ret0; ijmp(", text)
     if DOS:   # IRQ pendientes (temporizador, teclado…): se atienden en los saltos hacia atrás de los bucles
         text = text.replace("js_dbg(0xD7F9u,cur_fn,w_steps); goto", "js_dbg(0xD7F9u,cur_fn,w_steps); DOS_POLL(); goto")
+    if LIGERO:   # sin el contador de pasos ni las comprobaciones de pila (rt.h las deja vacías con RG35XX)
+        text = text.replace("if((++w_steps&0xFFFFFFu)==0u)js_dbg(0xD7F9u,cur_fn,w_steps); ", "")
+        text = re.sub(r" ?ESPCHK_[BTE]\([^;]*\);", "", text)
+        text = re.sub(r" ?CALLCHK(_I)?\([^;]*\);", "", text)
+        # PF perezosa: casi nunca se lee (1 lectura por miles de escrituras) y la paridad es una llamada a libgcc en ARM.
+        # PF guarda el byte del resultado; PFLAG (rt.h) calcula la bandera solo donde se lee. Las escrituras de un 0/1
+        # (popf, sahf, FPU) se codifican: 0 = paridad par (PF=1), 1 = impar (PF=0)
+        text = re.sub(r"\bPF ?= ?((?:(?!__builtin_parity)[^;])+);", r"PF = ((\1) ? 0u : 1u);", text)
+        text = re.sub(r"\bPF ?= ?\(__builtin_parity\(\(u32\)\((.*?)\)\) ?\^ ?1\);", r"PF = (u32)(\1);", text)
+        text = re.sub(r"\bPF\b(?! = )", "PFLAG", text)
+    if va in SALIDAS:   # RG35XX: cada salida de la función avisa antes (todas son «return;» en una función void)
+        text = re.sub(r"\breturn;", "{ " + SALIDAS[va] + " return; }", text)
     labels = set(re.findall(r"^  L_([0-9a-f]+):", text, re.M))
     text = re.sub(r"goto L_([0-9a-f]+);", lambda mm: mm.group(0) if mm.group(1) in labels
                   else "{ js_dbg(0xBADEu, 0x%su, 0); return; }" % mm.group(1), text)

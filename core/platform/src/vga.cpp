@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 
 u32 ticks_ms();
 
@@ -33,6 +34,15 @@ u8 dac[256][3];                    // 6 bits por componente
 u8 dac_wi, dac_wc, dac_ri, dac_rc;  // índice y componente de escritura/lectura
 u8 modo = 3;                       // modo de BIOS actual
 std::atomic<bool> sucio{true};
+#ifdef RG35XX
+// RG35XX: las filas del modo 12h que el juego ha escrito desde la última imagen (vga_present compone solo esas) y si hay
+// que componerla entera (paleta, registros, modo); «sucio» se marca sin barreras completas (va en cada byte de la VRAM)
+std::atomic<u32> g_filas[16];
+std::atomic<bool> g_todo{true};
+#define SUCIO_TODO() do { g_todo.store(true, std::memory_order_relaxed); sucio.store(true, std::memory_order_release); } while (0)
+#else
+#define SUCIO_TODO() (sucio = true)
+#endif
 
 // paleta por defecto del modo 12h/13h (los 16 colores de EGA/VGA y la escala de grises e intensidades de 13h)
 const u8 EGA16[16][3] = {{0, 0, 0}, {0, 0, 42}, {0, 42, 0}, {0, 42, 42}, {42, 0, 0}, {42, 0, 42}, {42, 21, 0}, {42, 42, 42},
@@ -79,9 +89,28 @@ u32 vga_rd8(u32 a) {
     return latch[gc[4] & 3];
 }
 
+#ifdef RG35XX
+// tras escribir los planos (el temporizador compone después de leer las marcas): la fila y «sucio»
+struct Marca {
+    u32 off;
+    ~Marca() {
+        if (!chain4()) {
+            u32 f = ((off - (((u32)crtc[0x0C] << 8) | crtc[0x0D])) & 0xFFFF) / 80;
+            if (f < 480) {
+                u32 m = 1u << (f & 31);
+                std::atomic<u32> &w = g_filas[f >> 5];
+                if (!(w.load(std::memory_order_relaxed) & m)) w.fetch_or(m, std::memory_order_relaxed);
+            }
+        } else g_todo.store(true, std::memory_order_relaxed);
+        sucio.store(true, std::memory_order_release);
+    }
+};
+#endif
+
 void vga_wr8(u32 a, u32 v8) {
     u32 off;
     if (!ventana(a, off)) return;
+#if !defined(RG35XX) || defined(RG35XX_TRAZA)
     // PCF7_VGA_TRAZA=desde-hasta (desplazamientos en hex): qué función escribe ahí (una vez por función)
     static const char *tz = std::getenv("PCF7_VGA_TRAZA");
     if (tz) {
@@ -100,8 +129,13 @@ void vga_wr8(u32 a, u32 v8) {
         }
         else if (off >= lo && off < hi) plog_once("vgaw" + std::to_string(cur_fn), "VGA: f_%x escribe en %x (modo %u, mapa %x, máscara %02x, valor %02x; ds %x base %x, es %x base %x)", cur_fn, off, gc[5] & 3, seq[2], gc[8], v8 & 0xFF, sreg[3], sbase[3], sreg[0], sbase[0]);
     }
+#endif
     u8 v = (u8)v8;
+#ifdef RG35XX
+    Marca marca{off};
+#else
     sucio = true;
+#endif
     if (chain4()) { planes[off & 3][off >> 2] = v; return; }
     u8 mapa = seq[2] & 0x0F;
     u8 rot = gc[3] & 7;
@@ -168,7 +202,28 @@ u32 vga_port_in(u32 port) {
     case 0x3CF: return gc[gc_i & 15];
     case 0x3D4: case 0x3B4: return crtc_i;
     case 0x3D5: case 0x3B5: return crtc[crtc_i & 31];
-    case 0x3DA: case 0x3BA: ac_flip = false; return estado1();
+    case 0x3DA: case 0x3BA: {
+        TRAZA(extern u32 g_st_3da; g_st_3da++;)
+        ac_flip = false;
+#ifdef RG35XX
+        // el juego espera al retrazado mirando el puerto sin parar (cientos de miles de veces por segundo): tras muchas
+        // lecturas seguidas iguales del bit 3, se duerme hasta el siguiente cambio (inicio o fin del retrazado, 70 Hz)
+        {
+            static u32 seguidas = 0;
+            static u8 ult = 0;
+            u8 r = estado1();
+            if ((r & 8) != ult) { ult = r & 8; seguidas = 0; return r; }
+            if (++seguidas < 64) return r;
+            seguidas = 0;
+            using namespace std::chrono;
+            u64 us = (u64)duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+            u64 f = us % 14286, falta = (r & 8) ? (f < 1400 ? 1400 - f : 1) : 14286 - f;
+            std::this_thread::sleep_for(microseconds(falta + 20));
+            return estado1();
+        }
+#endif
+        return estado1();
+    }
     }
     return 0xFF;
 }
@@ -178,7 +233,7 @@ void vga_port_out(u32 port, u32 v) {
     switch (port) {
     case 0x3C0:
         if (!ac_flip) ac_i = (u8)v;
-        else { ac[ac_i & 0x1F] = (u8)v; sucio = true; }
+        else { ac[ac_i & 0x1F] = (u8)v; SUCIO_TODO(); }
         ac_flip = !ac_flip;
         break;
     case 0x3C2: misc = (u8)v; break;
@@ -192,12 +247,15 @@ void vga_port_out(u32 port, u32 v) {
     case 0x3C9:
         dac[dac_wi][dac_wc] = (u8)(v & 0x3F);
         if (++dac_wc == 3) { dac_wc = 0; dac_wi++; }
-        sucio = true;
+        SUCIO_TODO();
         break;
     case 0x3CE: gc_i = (u8)v; break;
     case 0x3CF: gc[gc_i & 15] = (u8)v; break;
     case 0x3D4: case 0x3B4: crtc_i = (u8)v; break;
-    case 0x3D5: case 0x3B5: crtc[crtc_i & 31] = (u8)v; sucio = true; break;
+    case 0x3D5: case 0x3B5:
+        // PCF7_STATS (dos.cpp): cada cambio de la dirección de inicio (el partido pasa de página y desplaza así)
+        TRAZA(if ((crtc_i & 31) == 0x0C || (crtc_i & 31) == 0x0D) { extern u32 g_vga_inicios; if (crtc[crtc_i & 31] != (u8)v) g_vga_inicios++; })
+        crtc[crtc_i & 31] = (u8)v; SUCIO_TODO(); break;
     }
 }
 
@@ -229,20 +287,25 @@ void vga_set_mode(u8 m) {
     if (!(m & 0x80)) for (auto &p : planes) std::memset(p, 0, sizeof p);
     if (modo == 0x13) set_display_mode(320, 200, 8);
     else set_display_mode(640, 480, 8);
-    sucio = true;
+    SUCIO_TODO();
     plog("VGA: modo %02xh", modo);
 }
 u8 vga_mode() { return modo; }
 
 // int 10h AX=10xx: paleta (los valores en bruto: 6 bits)
-void vga_set_dac(u8 i, u8 r, u8 g, u8 b) { dac[i][0] = r & 0x3F; dac[i][1] = g & 0x3F; dac[i][2] = b & 0x3F; sucio = true; }
+void vga_set_dac(u8 i, u8 r, u8 g, u8 b) { dac[i][0] = r & 0x3F; dac[i][1] = g & 0x3F; dac[i][2] = b & 0x3F; SUCIO_TODO(); }
 void vga_get_dac(u8 i, u8 &r, u8 &g, u8 &b) { r = dac[i][0]; g = dac[i][1]; b = dac[i][2]; }
-void vga_set_ac(u8 i, u8 v) { ac[i & 0x1F] = v; sucio = true; }
+void vga_set_ac(u8 i, u8 v) { ac[i & 0x1F] = v; SUCIO_TODO(); }
 u8 vga_get_ac(u8 i) { return ac[i & 0x1F]; }
 
 // Compone la imagen en el framebuffer de la plataforma si algo ha cambiado
+#ifdef RG35XX
+bool vga_pendiente() { return sucio.load(std::memory_order_relaxed); }   // (dos.cpp: el temporizador despierta para componer)
+#endif
+
 void vga_present() {
     // PCF7_VGA_ESTADO: cada ~5 s, registros y contenido (diagnóstico de pantallas negras)
+#if !defined(RG35XX) || defined(RG35XX_TRAZA)
     static const bool estado = std::getenv("PCF7_VGA_ESTADO") != nullptr;
     static u32 ult = 0;
     if (estado && ticks_ms() - ult > 5000) {
@@ -253,7 +316,15 @@ void vga_present() {
         plog("VGA: modo %02xh seq4 %02x mapa %x gc5 %02x gc6 %02x crtc inicio %02x%02x offset %02x alto %02x; planos %u %u %u %u; DAC no negros %u",
              modo, seq[4], seq[2], gc[5], gc[6], crtc[0x0C], crtc[0x0D], crtc[0x13], crtc[0x12], nz[0], nz[1], nz[2], nz[3], dz);
     }
+#endif
+#ifdef RG35XX
+    if (!sucio.exchange(false, std::memory_order_acquire)) return;
+    bool todo = g_todo.exchange(false, std::memory_order_relaxed);
+    u32 filas[16];
+    for (int i = 0; i < 16; i++) filas[i] = g_filas[i].exchange(0, std::memory_order_relaxed);
+#else
     if (!sucio.exchange(false)) return;
+#endif
     Display &d = display();
     std::lock_guard<std::mutex> lk(d.mx);
     Screen &s = d.screen;
@@ -293,6 +364,9 @@ void vga_present() {
         }
         int alto = modo == 0x12 || modo == 0x11 ? 480 : 350;
         for (int y = 0; y < alto && y < s.h; y++) {
+#ifdef RG35XX
+            if (!todo && !(filas[y >> 5] & (1u << (y & 31)))) continue;   // fila sin cambios
+#endif
             u32 fila = inicio + (u32)y * 80;
             u8 *dst = fb + y * s.pitch;
             for (int bx = 0; bx < 80; bx++) {
@@ -309,5 +383,8 @@ void vga_present() {
         std::memset(fb, 0, (size_t)s.pitch * s.h);   // modo de texto: negro
     }
     s.frame++;
+#ifdef RG35XX
+    d.frame_cv.notify_all();
+#endif
 }
 #endif

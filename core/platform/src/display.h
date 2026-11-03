@@ -49,6 +49,7 @@ struct Display {
     VideoOverlay video;
     CaretOverlay caret;
     std::condition_variable input_cv;
+    std::condition_variable frame_cv;   // (RG35XX: vga.cpp avisa de cada imagen nueva al anfitrión)
     std::deque<InEvent> input;
     bool keys[256] = {};       // estado de teclas (GetAsyncKeyState)
     int mouse_x = 0, mouse_y = 0;

@@ -9,6 +9,8 @@
 #include <mutex>
 #include <set>
 #include <vector>
+#include <thread>
+#include <chrono>
 
 extern "C" {
 u8 MEM[MEMSZ];
@@ -25,6 +27,9 @@ static std::mutex g_logmx;
 // Además de stderr, todo se copia a $PCF7_LOG (por defecto <carpeta de trabajo>/<juego>.log) para poder ver
 // qué pasó cuando el juego se lanza sin terminal.
 static FILE *logfile() {
+#ifdef RG35XX   // en la consola no se escribe ningún registro en la tarjeta: solo stderr
+    return nullptr;
+#endif
     static FILE *f = [] {
         const char *p = std::getenv("PCF7_LOG");
         std::string path = p && *p ? p : juego_trabajo() + "/" + JUEGO_ID + ".log";
@@ -44,6 +49,7 @@ static void logv(const char *fmt, va_list ap) {
 }
 static void logf(const char *fmt, ...) { va_list ap; va_start(ap, fmt); logv(fmt, ap); va_end(ap); }
 
+#if !defined(RG35XX) || defined(RG35XX_TRAZA)
 void plog(const char *fmt, ...) {
     std::lock_guard<std::mutex> lk(g_logmx);
     va_list ap; va_start(ap, fmt);
@@ -64,6 +70,7 @@ void plog_once(const std::string &key, const char *fmt, ...) {
     va_end(ap);
     plog("%s", buf);
 }
+#endif
 
 u32 call_stub(void (*f)(void), std::initializer_list<u32> a) {
     u32 sp = esp;
@@ -398,6 +405,36 @@ void fatal(const char *fmt, ...) {
     }
     std::exit(70);
 }
+
+#ifdef RG35XX
+// rt.h: los accesos fuera del camino directo (memoria baja de DOS, ventana de la VGA, fuera de MEM)
+extern "C" u32 mem_rd(u32 a, u32 n) {
+    if (a > MEMSZ - n) { js_bad(a); return 0; }
+#ifdef PCF_DOS
+    if (a == 0x46C) {   // los ticks de la BIOS (18,2 Hz): el juego espera a que cambien mirándolos sin parar
+        TRAZA(extern u32 g_st_46c; g_st_46c++;)
+        static u32 seguidas = 0, ult = 0;
+        u32 v;
+        std::memcpy(&v, MEM + a, 4);
+        if (v != ult) { ult = v; seguidas = 0; }
+        else if (++seguidas >= 64) { seguidas = 0; std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+    }
+#endif
+#ifdef PCF_DOS
+    if (VGA_EN(a)) { u32 v = 0; for (u32 i = 0; i < n; i++) v |= vga_rd8(a + i) << (8 * i); return v; }
+#endif
+    u32 v = 0;
+    std::memcpy(&v, MEM + a, n);
+    return v;
+}
+extern "C" void mem_wr(u32 a, u32 v, u32 n) {
+    if (a > MEMSZ - n) { js_bad(a); return; }
+#ifdef PCF_DOS
+    if (VGA_EN(a)) { for (u32 i = 0; i < n; i++) vga_wr8(a + i, (v >> (8 * i)) & 0xFF); return; }
+#endif
+    std::memcpy(MEM + a, &v, n);
+}
+#endif
 
 extern "C" void js_bad(u32 a) {
     static u32 n = 0;

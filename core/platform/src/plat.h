@@ -27,8 +27,13 @@ constexpr u32 STACK_LO = 0x01000000;     // pila del hilo principal: 15 MB
 #endif
 constexpr u32 STACK_HI = 0x01F00000;
 constexpr u32 HEAP_LO = PCF7_HEAP_LO;    // por encima de los módulos y los trampolines
+#ifdef RG35XX   // MEM de 64 MB (rt.h): 56 MB de montículo hasta 0x3800000 y 8 MB de vistas
+constexpr u32 HEAP_HI = 0x03800000;
+constexpr u32 MAP_LO = 0x03800000;
+#else
 constexpr u32 HEAP_HI = 0x1C000000;      // 448 MB
 constexpr u32 MAP_LO = 0x1C000000;       // vistas de ficheros mapeados (MapViewOfFile): 64 MB
+#endif
 constexpr u32 MAP_HI = MEMSZ;
 }  // namespace mm
 
@@ -55,8 +60,17 @@ u32 heap_size(u32 p);
 u32 heap_realloc(u32 p, u32 n, bool zero = false);
 
 // Registro de diagnóstico (stderr). `once` evita repetir el mismo aviso.
+// RG35XX: sin registro ninguno (ni se evalúan los argumentos) ni medidas (TRAZA), salvo con RG35XX_TRAZA (las
+// compilaciones de prueba); quedan los errores fatales (fatal, el manejador de fallos del anfitrión)
+#if defined(RG35XX) && !defined(RG35XX_TRAZA)
+#define plog(...) ((void)0)
+#define plog_once(...) ((void)0)
+#define TRAZA(...)
+#else
 void plog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void plog_once(const std::string &key, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+#define TRAZA(...) __VA_ARGS__
+#endif
 [[noreturn]] void fatal(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 // Rutas: traduce una ruta de Windows del juego a una ruta del host (insensible a mayúsculas).

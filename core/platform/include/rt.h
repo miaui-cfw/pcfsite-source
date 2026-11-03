@@ -23,10 +23,20 @@
 extern "C" {
 #endif
 
+/* RG35XX: las ayudas de este fichero, siempre en línea (el C traducido se compila con -fno-inline) */
+#ifdef RG35XX
+#define RT_INLINE static inline __attribute__((always_inline))
+#else
+#define RT_INLINE static inline
+#endif
 typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
 typedef int8_t i8; typedef int16_t i16; typedef int32_t i32; typedef int64_t i64;
 
+#ifdef RG35XX
+#define MEMSZ (1u << 26)   /* RG35XX: 64 MB (el 4.0 usa unos 20) */
+#else
 #define MEMSZ (1u << 29)
+#endif
 extern u8 MEM[];
 
 void js_bad(u32 a);                       /* acceso fuera de MEM */
@@ -47,7 +57,24 @@ void vga_wr8(u32 a, u32 v);
 #define VGA_WR(a, v, n)
 #endif
 
-static inline u32 rd32(u32 a) { if (a > MEMSZ - 4) { js_bad(a); return 0; } VGA_RD(a, 4) u32 v; __builtin_memcpy(&v, MEM + a, 4); return v; }
+#ifdef RG35XX
+/* RG35XX: los accesos a memoria van en línea siempre (el C traducido se compila con -fno-inline) y con una sola
+ * comparación: por encima de la memoria baja de DOS (que incluye la ventana de la VGA) y dentro de MEM, directo; lo
+ * demás (memoria baja, VGA, fuera de MEM) por mem_rd/mem_wr (core.cpp), que hacen las comprobaciones de siempre. */
+#define MEM_BAJA 0xC0000u
+u32 mem_rd(u32 a, u32 n);
+void mem_wr(u32 a, u32 v, u32 n);
+#define MEM_DIRECTO(a, n) __builtin_expect((u32)((a) - MEM_BAJA) <= MEMSZ - (n) - MEM_BAJA, 1)
+RT_INLINE u32 rd32(u32 a) { if (MEM_DIRECTO(a, 4)) { u32 v; __builtin_memcpy(&v, MEM + a, 4); return v; } return mem_rd(a, 4); }
+RT_INLINE void wr32(u32 a, u32 v) { if (MEM_DIRECTO(a, 4)) { __builtin_memcpy(MEM + a, &v, 4); return; } mem_wr(a, v, 4); }
+RT_INLINE u32 rd16(u32 a) { if (MEM_DIRECTO(a, 2)) { u16 v; __builtin_memcpy(&v, MEM + a, 2); return v; } return mem_rd(a, 2); }
+RT_INLINE void wr16(u32 a, u32 v) { if (MEM_DIRECTO(a, 2)) { u16 w = (u16)v; __builtin_memcpy(MEM + a, &w, 2); return; } mem_wr(a, v, 2); }
+RT_INLINE u32 rd8(u32 a) { if (MEM_DIRECTO(a, 1)) return MEM[a]; return mem_rd(a, 1); }
+RT_INLINE void wr8(u32 a, u32 v) { if (MEM_DIRECTO(a, 1)) { MEM[a] = (u8)v; return; } mem_wr(a, v, 1); }
+/* PF perezosa (recomp/lift.py con PCF7_RG35XX=1): PF guarda el byte del último resultado; la bandera, al leerla */
+#define PFLAG ((u32)(__builtin_parity(PF & 0xFFu) ^ 1))
+#else
+RT_INLINE u32 rd32(u32 a) { if (a > MEMSZ - 4) { js_bad(a); return 0; } VGA_RD(a, 4) u32 v; __builtin_memcpy(&v, MEM + a, 4); return v; }
 #ifdef PCF7_WATCH_WRITES
 /* diagnóstico (cmake -DPCF7_WATCH_WRITES=ON): escrituras de 32 bits en la palabra de PCF7_MEMWATCH */
 extern u32 g_memwatch_w;
@@ -56,9 +83,12 @@ void memwatch_write(u32 a, u32 v);
 #else
 #define WATCH_W(a, v) do { } while (0)
 #endif
-static inline void wr32(u32 a, u32 v) { if (a > MEMSZ - 4) { js_bad(a); return; } VGA_WR(a, v, 4) WATCH_W(a, v); __builtin_memcpy(MEM + a, &v, 4); }
-static inline u32 rd16(u32 a) { if (a > MEMSZ - 2) { js_bad(a); return 0; } VGA_RD(a, 2) u16 v; __builtin_memcpy(&v, MEM + a, 2); return v; }
-static inline void wr16(u32 a, u32 v) { if (a > MEMSZ - 2) { js_bad(a); return; } VGA_WR(a, v, 2) u16 w = (u16)v; __builtin_memcpy(MEM + a, &w, 2); }
+RT_INLINE void wr32(u32 a, u32 v) { if (a > MEMSZ - 4) { js_bad(a); return; } VGA_WR(a, v, 4) WATCH_W(a, v); __builtin_memcpy(MEM + a, &v, 4); }
+RT_INLINE u32 rd16(u32 a) { if (a > MEMSZ - 2) { js_bad(a); return 0; } VGA_RD(a, 2) u16 v; __builtin_memcpy(&v, MEM + a, 2); return v; }
+RT_INLINE void wr16(u32 a, u32 v) { if (a > MEMSZ - 2) { js_bad(a); return; } VGA_WR(a, v, 2) u16 w = (u16)v; __builtin_memcpy(MEM + a, &w, 2); }
+RT_INLINE u32 rd8(u32 a) { if (a >= MEMSZ) { js_bad(a); return 0; } VGA_RD(a, 1) return MEM[a]; }
+RT_INLINE void wr8(u32 a, u32 v) { if (a >= MEMSZ) { js_bad(a); return; } VGA_WR(a, v, 1) MEM[a] = (u8)v; }
+#endif
 /* inmediatos vivos (lift.py): el valor se lee de los bytes de la propia instrucción en MEM, para que un EXE modificado
  * por un mod (imagen.cpp aplica sus diferencias sobre la imagen) cambie fechas, tamaños, identificadores… */
 #define IMM8(a) ((u32)MEM[(a)])
@@ -66,25 +96,33 @@ static inline void wr16(u32 a, u32 v) { if (a > MEMSZ - 2) { js_bad(a); return; 
 #define IMM32(a) ((u32)MEM[(a)] | ((u32)MEM[(a) + 1] << 8) | ((u32)MEM[(a) + 2] << 16) | ((u32)MEM[(a) + 3] << 24))
 #define IMMS8(a) ((u32)(i32)(i8)MEM[(a)])
 #define IMMS16(a) ((u32)(i32)(i16)IMM16(a))
-static inline u32 rd8(u32 a) { if (a >= MEMSZ) { js_bad(a); return 0; } VGA_RD(a, 1) return MEM[a]; }
-static inline void wr8(u32 a, u32 v) { if (a >= MEMSZ) { js_bad(a); return; } VGA_WR(a, v, 1) MEM[a] = (u8)v; }
-static inline u64 rd64(u32 a) { return (u64)rd32(a) | ((u64)rd32(a + 4) << 32); }
-static inline void wr64(u32 a, u64 v) { wr32(a, (u32)v); wr32(a + 4, (u32)(v >> 32)); }
+RT_INLINE u64 rd64(u32 a) { return (u64)rd32(a) | ((u64)rd32(a + 4) << 32); }
+RT_INLINE void wr64(u32 a, u64 v) { wr32(a, (u32)v); wr32(a + 4, (u32)(v >> 32)); }
 
-static inline double F32(u32 b) { union { u32 i; float f; } u; u.i = b; return u.f; }
-static inline double F64(u64 b) { union { u64 i; double d; } u; u.i = b; return u.d; }
-static inline double F80(u32 a) {
+RT_INLINE double F32(u32 b) { union { u32 i; float f; } u; u.i = b; return u.f; }
+RT_INLINE double F64(u64 b) { union { u64 i; double d; } u; u.i = b; return u.d; }
+RT_INLINE double F80(u32 a) {
     u64 m = rd64(a); u32 e = rd16(a + 8); u32 s = e >> 15; int ex = e & 0x7FFF; double v;
     if (ex == 0 && m == 0) v = 0.0; else v = (double)m * __builtin_exp2((double)(ex - 16383 - 63));
     return s ? -v : v;
 }
-static inline u32 B32(double d) { union { u32 i; float f; } u; u.f = (float)d; return u.i; }
-static inline u64 B64(double d) { union { u64 i; double d2; } u; u.d2 = d; return u.i; }
+RT_INLINE u32 B32(double d) { union { u32 i; float f; } u; u.f = (float)d; return u.i; }
+RT_INLINE u64 B64(double d) { union { u64 i; double d2; } u; u.d2 = d; return u.i; }
 
 extern u32 eax, ecx, edx, ebx, esp, ebp, esi, edi, CF, ZF, SF, OF, PF, t, DF;
 extern u32 cur_fn; extern u32 fnring[256]; extern u32 fnring_i;
 /* PCF7_WATCH="addr,addr…": registra las primeras entradas en esas funciones (diagnóstico) */
 extern int g_watch; void fn_watch(u32 fn);
+#ifdef RG35XX
+/* RG35XX, PC Fútbol 4.0 (platform/rg35xx/menus.cpp): la rutina de ventana de la biblioteca de Dinamic acaba de recibir
+   esta ventana (y dónde está la variable de la ventana de arriba de la pila); su editor de una línea empieza con este
+   texto (longitud máxima, quién lo llama) */
+void rg_ventana(u32 w, u32 cima);
+void rg_texto(u32 texto, u32 max, u32 ret);
+void rg_texto_fin(void);
+void rg_joy_calibra(void);   /* (dos.cpp) el juego va a medir el centro del joystick */
+void rg_lista(u32 abierta);  /* (menus.cpp) un menú de nombres del partido que solo lee cursores e Intro */
+#endif
 /* EFLAGS: bits altos (AC, ID) que el código puede alternar con pushfd/popfd; CPUID de un Pentium II */
 extern u32 EFL_HI; void cpuid_emul(void);
 extern u32 w_steps;
@@ -97,7 +135,7 @@ extern u32 g_ret_expected;   /* dirección de retorno que espera el marco actual
 extern u32 g_sombra[4096];
 extern u32 g_sombra_n;
 extern u32 g_ret_jump;
-static inline int dos_en_sombra(u32 a) { for (u32 i = g_sombra_n; i-- > 0;) if (g_sombra[i] == a) return 1; return 0; }
+RT_INLINE int dos_en_sombra(u32 a) { for (u32 i = g_sombra_n; i-- > 0;) if (g_sombra[i] == a) return 1; return 0; }
 #define DOS_CALL_PRE(ra) do { if (g_sombra_n < 4096) g_sombra[g_sombra_n++] = (ra); g_ret_expected = (ra); } while (0)
 #define DOS_CALL_POST(ra) do { if (g_sombra_n) g_sombra_n--; if (g_ret_jump) { if (g_ret_jump == (ra)) g_ret_jump = 0; else return; } } while (0)
 extern u32 sreg[6];
@@ -115,11 +153,11 @@ void call_regchg(u32 at, u32 s, u32 b, u32 d);   /* diagnóstico: esi/ebx/edi ca
 extern double ST[8]; extern u32 TOP, FPUCW, FPUSW; extern u64 MM[8];
 /* conversión a entero como x86: fuera de rango (o NaN) da el "entero indefinido" 0x80…0 (en ARM64 el
    cast de C satura, y en C es comportamiento indefinido) */
-static inline u32 fpu_i32(double v) { return (v >= -2147483648.0 && v < 2147483648.0) ? (u32)(i32)v : 0x80000000u; }
-static inline u32 fpu_i16(double v) { return (v >= -32768.0 && v < 32768.0) ? (u32)(u16)(i16)v : 0x8000u; }
-static inline u64 fpu_i64(double v) { return (v >= -9223372036854775808.0 && v < 9223372036854775808.0) ? (u64)(i64)v : 0x8000000000000000ull; }
+RT_INLINE u32 fpu_i32(double v) { return (v >= -2147483648.0 && v < 2147483648.0) ? (u32)(i32)v : 0x80000000u; }
+RT_INLINE u32 fpu_i16(double v) { return (v >= -32768.0 && v < 32768.0) ? (u32)(u16)(i16)v : 0x8000u; }
+RT_INLINE u64 fpu_i64(double v) { return (v >= -9223372036854775808.0 && v < 9223372036854775808.0) ? (u64)(i64)v : 0x8000000000000000ull; }
 /* redondeo de la FPU según el control (fist/fistp/frndint): 0 al par más cercano, 1 abajo, 2 arriba, 3 truncar */
-static inline double fpu_rnd(double v) {
+RT_INLINE double fpu_rnd(double v) {
     switch ((FPUCW >> 10) & 3) {
     case 0: return __builtin_nearbyint(v);
     case 1: return __builtin_floor(v);
@@ -165,7 +203,7 @@ void call_mismatch_i(u32 at, u32 c0, u32 tg);
 #define ESPCHK_E(fn, at) do { if (esp != _e0) esp_mismatch(fn, at, _e0); } while (0)
 
 /* ---- para los stubs del sistema (convención de Windows: argumentos en la pila emulada) ---- */
-static inline u32 arg(u32 i) { return rd32(esp + 4 + 4 * i); }
+RT_INLINE u32 arg(u32 i) { return rd32(esp + 4 + 4 * i); }
 /* devuelve v en EAX y limpia la dirección de retorno + n dwords de argumentos (stdcall) */
 #define RET(v, n) do { eax = (u32)(v); esp += 4 + 4 * (n); return; } while (0)
 

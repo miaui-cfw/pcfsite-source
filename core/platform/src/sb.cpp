@@ -9,7 +9,11 @@
 #ifdef PCF_DOS
 #include "plat.h"
 
+#ifdef RG35XX
+#include <SDL.h>
+#else
 #include <SDL3/SDL.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -57,7 +61,11 @@ u8 g_ultima = 128;
 u32 g_t_irq = 0;           // diagnóstico: cuándo saltó la última IRQ de fin de bloque y huecos en la salida
 u32 g_huecos = 0;
 u32 g_ult_pull = 0;        // última vez que el dispositivo pidió audio (si no pide, avanza con el reloj)
+#ifdef RG35XX
+SDL_AudioDeviceID g_stream = 0;   // SDL2: el dispositivo (estéreo siempre: la consola toca el mono al doble de velocidad)
+#else
 SDL_AudioStream *g_stream = nullptr;
+#endif
 u32 g_vol_pct = 100;
 
 const char *nombre_orden(u8 c) {
@@ -156,6 +164,31 @@ void generar(std::vector<float> &out, int n) {
     if (dump) { std::fwrite(out.data(), sizeof(float), out.size(), dump); std::fflush(dump); }
 }
 
+#ifdef RG35XX
+// Hilo de audio de SDL2: n tramas estéreo de 16 bits
+void SDLCALL mezcla(void *, Uint8 *buf, int len) {
+    int n = len / 4;
+    static std::vector<float> out;
+    {
+        std::lock_guard<std::mutex> lk(g_mx);
+        g_ult_pull = ticks_ms();
+        generar(out, n);
+    }
+    Sint16 *o = (Sint16 *)buf;
+    for (int i = 0; i < 2 * n; i++) { float v = out[i] * 32767.f; o[i] = (Sint16)(v > 32767.f ? 32767.f : v < -32768.f ? -32768.f : v); }
+}
+
+void abrir_audio() {
+    if (g_stream) return;
+    if (!SDL_WasInit(SDL_INIT_AUDIO) && SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) { plog("SB: audio: %s", SDL_GetError()); return; }
+    SDL_AudioSpec want{}, got{};
+    want.freq = OUT_RATE; want.format = AUDIO_S16SYS; want.channels = 2; want.samples = 1024; want.callback = mezcla;
+    g_stream = SDL_OpenAudioDevice(nullptr, 0, &want, &got, 0);
+    if (!g_stream) { plog("SB: audio: %s", SDL_GetError()); return; }
+    SDL_PauseAudioDevice(g_stream, 0);
+    plog("SB: Sound Blaster en 0x%x, IRQ 5, DMA 1 (%s a %d Hz, %d canales)", BASE, SDL_GetCurrentAudioDriver(), got.freq, got.channels);
+}
+#else
 // Hilo de audio de SDL: n tramas estéreo float
 void SDLCALL mezcla(void *, SDL_AudioStream *stream, int additional, int) {
     int n = additional / (int)(2 * sizeof(float));
@@ -178,6 +211,7 @@ void abrir_audio() {
     SDL_ResumeAudioStreamDevice(g_stream);
     plog("SB: Sound Blaster en 0x%x, IRQ 5, DMA 1 (%s a %d Hz)", BASE, SDL_GetCurrentAudioDriver(), OUT_RATE);
 }
+#endif
 
 }  // namespace
 

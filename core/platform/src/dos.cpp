@@ -27,6 +27,7 @@
 #include <ctime>
 #include <deque>
 #include <map>
+#include <condition_variable>
 #include <mutex>
 #include <set>
 #include <setjmp.h>
@@ -35,6 +36,11 @@
 
 u32 ticks_ms();
 void process_exit(u32 code);   // loader.cpp
+#ifdef RG35XX
+bool vfs_borrar(const std::string &winpath);   // vfs.cpp: borrados de la capa de escritura
+void vfs_creado(const std::string &winpath);
+bool vfs_oculto(const std::string &dir, const std::string &nombre);
+#endif
 u32 vga_port_in(u32 port);     // vga.cpp
 void vga_port_out(u32 port, u32 v);
 void vga_set_mode(u8 m);
@@ -44,6 +50,9 @@ void vga_get_dac(u8 i, u8 &r, u8 &g, u8 &b);
 void vga_set_ac(u8 i, u8 v);
 u8 vga_get_ac(u8 i);
 void vga_present();
+#ifdef RG35XX
+bool vga_pendiente();
+#endif
 bool sb_puerto(u32 port);      // sb.cpp: Sound Blaster (puertos 0x220-0x22F, DMA 8237, IRQ 5)
 u32 sb_in(u32 port);
 void sb_out(u32 port, u32 v);
@@ -51,6 +60,10 @@ bool sb_irq_pendiente();
 void sb_tick();
 void sb_avance_tick(double hz);
 
+// PCF7_STATS: el ritmo del juego cada 10 s (IRQ 0 servidas y debidas, atraso, cambios de página del CRTC)
+u32 g_vga_inicios = 0;            // vga.cpp: cambios de la dirección de inicio del CRTC
+static u32 g_st_irq0 = 0, g_st_pend_max = 0, g_st_debidos = 0;
+u32 g_st_3da = 0, g_st_raton = 0, g_st_tecla = 0, g_st_46c = 0, g_st_joy = 0;   // sondeos: retrazado, ratón (33h/03), teclado (16h/01), ticks, joystick (disparos)
 u32 g_ret_expected = 0xC0DEF00Du;
 u32 g_sombra[4096];
 u32 g_sombra_n = 0;
@@ -114,6 +127,10 @@ struct Raton { int x = 320, y = 240, botones = 0, minx = 0, maxx = 639, miny = 0
 struct EvRaton { u32 ev; int botones, x, y; };
 std::deque<EvRaton> g_ev_raton;   // eventos para la rutina del juego (int 33h AX=000Ch), uno a uno
 std::atomic<bool> g_fin{false};
+#ifdef RG35XX
+u32 g_t_fin = 0;            // cuándo llegó la orden de terminar
+u32 g_ult_escritura = 0;    // la última escritura en un fichero (int 21h 3Ch/40h)
+#endif
 bool g_en_irq = false;
 
 const char ASCII_MIN[0x3A] = {0, 27, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '\'', '\xa1', 8, 9, 'q', 'w', 'e', 'r', 't', 'y',
@@ -168,21 +185,60 @@ void host_input() {
             }
             break;
         }
-        case InKind::Quit: g_fin = true; break;
+        case InKind::Quit:
+            g_fin = true;
+#ifdef RG35XX   // que el juego llegue a irq_servir (el temporizador se para con g_fin): ahí termina
+            g_t_fin = ticks_ms();
+            g_irq_pend = 1;
+#endif
+            break;
         default: break;
         }
     }
 }
+
+#ifdef RG35XX
+// RG35XX: el hilo del juego, en un menú quieto, espera aquí a la siguiente IRQ (el tick del temporizador o una entrada
+// del anfitrión) en vez de preguntar por el teclado sin parar; el temporizador lo despierta al dejar una IRQ pendiente
+std::mutex g_esp_mx;
+std::condition_variable g_esp_cv;
+void esperar_irq() {
+    std::unique_lock<std::mutex> lk(g_esp_mx);
+    g_esp_cv.wait_for(lk, std::chrono::milliseconds(25), [] { return g_irq_pend != 0 || g_fin; });
+}
+void despertar_juego() {
+    { std::lock_guard<std::mutex> lk(g_esp_mx); }
+    g_esp_cv.notify_one();
+}
+#endif
 
 // Hilo del host: IRQ 0 al ritmo del 8253, ticks de la BIOS (18,2 Hz), entrada y pantalla
 void temporizador() {
     using clk = std::chrono::steady_clock;
     auto t0 = clk::now();
     double hechos = 0, bios = 0;
-    u32 ult_pant = 0, div_ant = 0;
+    u32 ult_pant = 0, div_ant = 0, ult_stats = ticks_ms();
     auto t_div = t0;
+#ifdef RG35XX
+    auto t_pant = t0;
+#endif
     while (!g_fin) {
+#ifdef RG35XX
+        // RG35XX: dormir hasta lo siguiente que toca (la próxima IRQ 0, el próximo tick de la BIOS, la imagen si el
+        // juego ha dibujado) o hasta que el anfitrión mande una entrada: ~100-160 vueltas por segundo, no 2000
+        {
+            using dur = std::chrono::duration<double>;
+            u32 dv = g_pit_div ? g_pit_div.load() : 65536;
+            auto prox = dv != div_ant ? clk::now() : t_div + std::chrono::duration_cast<clk::duration>(dur((hechos + 1) * dv / 1193182.0));
+            prox = std::min(prox, t0 + std::chrono::duration_cast<clk::duration>(dur((bios + 1) * 65536 / 1193182.0)));
+            if (vga_pendiente()) prox = std::min(prox, t_pant + std::chrono::milliseconds(16));
+            Display &d = display();
+            std::unique_lock<std::mutex> lk(d.mx);
+            d.input_cv.wait_until(lk, prox, [&] { return !d.input.empty() || g_fin; });
+        }
+#else
         std::this_thread::sleep_for(std::chrono::microseconds(500));
+#endif
         double s = std::chrono::duration<double>(clk::now() - t0).count();
         u32 div = g_pit_div ? g_pit_div.load() : 65536;
         if (div != div_ant) { div_ant = div; t_div = clk::now(); hechos = 0; }   // divisor nuevo: la cuenta empieza de cero
@@ -190,7 +246,8 @@ void temporizador() {
         if (debidos - hechos >= 1) {
             u32 n = (u32)(debidos - hechos);
             hechos += n;
-            if (g_timer_pend < 200) g_timer_pend += n;   // si el juego se para del todo, no se acumulan sin fin (2 s)
+            if (g_timer_pend < 200) g_timer_pend += n;
+            TRAZA(g_st_debidos += n;)   // si el juego se para del todo, no se acumulan sin fin (2 s)
             g_irq_pend = 1;
         }
         double tb = s * 1193182.0 / 65536;
@@ -198,7 +255,25 @@ void temporizador() {
         host_input();
         sb_tick();
         u32 ms = ticks_ms();
+#ifdef RG35XX
+        if (g_irq_pend) despertar_juego();
+        if (clk::now() - t_pant >= std::chrono::milliseconds(16)) { t_pant = clk::now(); vga_present(); }
+        (void)ult_pant;
+#else
         if (ms - ult_pant >= 16) { ult_pant = ms; vga_present(); }
+#endif
+#if !defined(RG35XX) || defined(RG35XX_TRAZA)
+        static const bool stats = std::getenv("PCF7_STATS") != nullptr;
+        if (stats && ms - ult_stats >= 10000) {
+            double sg = (ms - ult_stats) / 1000.0;
+            plog("ritmo: IRQ0 %u servidas de %u debidas (%.1f Hz), atraso máx %u, cambios de página del CRTC %u (%.1f/s); sondeos/s: 3DA %.0f, ratón %.0f, teclado %.0f, ticks %.0f, joystick %.0f",
+                 g_st_irq0, g_st_debidos, 1193182.0 / (g_pit_div ? g_pit_div.load() : 65536), g_st_pend_max, g_vga_inicios,
+                 g_vga_inicios / sg, g_st_3da / sg, g_st_raton / sg, g_st_tecla / sg, g_st_46c / sg, g_st_joy / sg);
+            g_st_irq0 = g_st_debidos = g_st_pend_max = g_vga_inicios = 0;
+            g_st_3da = g_st_raton = g_st_tecla = g_st_46c = g_st_joy = 0;
+            ult_stats = ms;
+        }
+#endif
     }
 }
 
@@ -243,8 +318,10 @@ void irq_servir() {
     g_en_irq = true;
     g_irq_pend = 0;
     // todos los ticks pendientes: el juego mezcla el sonido por ticks y un tick perdido deja un hueco en el búfer
+    TRAZA(if (g_timer_pend > g_st_pend_max) g_st_pend_max = g_timer_pend;)
     for (int vueltas = 0; vueltas < 200 && g_timer_pend; vueltas++) {
         g_timer_pend--;
+        TRAZA(g_st_irq0++;)
         static const bool sin_irq0 = std::getenv("PCF7_SIN_IRQ0") != nullptr;   // diagnóstico
         if (g_pm[8].off && !sin_irq0) llamar_manejador(g_pm[8]);
         sb_avance_tick(1193182.0 / (g_pit_div ? g_pit_div.load() : 65536));   // el DMA de la Sound Blaster va con los ticks
@@ -289,11 +366,43 @@ void irq_servir() {
         llamar_manejador(cb, true);
         eax = r[0]; ecx = r[1]; edx = r[2]; ebx = r[3]; esi = r[6]; edi = r[7];
     }
+#ifdef RG35XX
+    // SIGTERM (MinUI se apaga): se termina, pero no en mitad de una grabación (escrituras en los últimos 300 ms; 2 s
+    // como mucho), para no dejar una partida a medias
+    if (g_fin) {
+        u32 t = ticks_ms();
+        if (t - g_ult_escritura > 300 || t - g_t_fin > 2000) process_exit(0);
+        g_irq_pend = 1;
+    }
+#else
     if (g_fin) process_exit(0);
+#endif
     g_en_irq = false;
 }
 
 // ---------------------------------------------------------------- puertos
+#ifdef RG35XX
+// RG35XX: el joystick analógico del puerto de juegos, con la cruceta y dos botones (dos_joystick, desde el anfitrión).
+// El juego dispara el puerto (escritura) y cuenta las lecturas que tarda cada eje en caer; lo compara con lo que contó
+// al calibrar con la palanca en el centro (izquierda/arriba: menos de la mitad; derecha/abajo: más de 1,5 veces).
+// Contar lecturas, no tiempo: sale igual a cualquier velocidad de la CPU
+std::atomic<u32> g_joy{0};   // 1 arriba 2 abajo 4 izquierda 8 derecha 0x10 botón 1 0x20 botón 2
+u32 g_joy_lect = 0;
+// la calibración dispara el puerto tres veces (ver si está el joystick 1, contar su centro, ver si está el 2): esas
+// lecturas, en el centro y sin botones, se pulse lo que se pulse
+u32 g_joy_calib = 0;
+bool g_joy_centro = false;
+extern "C" void rg_joy_calibra() { g_joy_calib = 3; }
+void dos_joystick(u32 estado) { g_joy.store(estado, std::memory_order_relaxed); }
+static u32 joy_in() {
+    u32 j = g_joy_centro ? 0 : g_joy.load(std::memory_order_relaxed), k = ++g_joy_lect;
+    u32 cx = j & 4 ? 10 : j & 8 ? 80 : 40, cy = j & 1 ? 10 : j & 2 ? 80 : 40;
+    u32 v = 0xF0 | (k <= cx ? 1 : 0) | (k <= cy ? 2 : 0);   // el joystick 2 no está (sus ejes, 0)
+    if (j & 0x10) v &= ~0x10u;
+    if (j & 0x20) v &= ~0x20u;
+    return v;
+}
+#endif
 u32 port_in(u32 port, u32 size) {
     if (size == 2) return port_in(port, 1) | (port_in(port + 1, 1) << 8);
     if (size == 4) return port_in(port, 2) | (port_in(port + 2, 2) << 16);
@@ -306,7 +415,11 @@ u32 port_in(u32 port, u32 size) {
     case 0x60: return g_port60;
     case 0x61: return 0x20;
     case 0x64: { std::lock_guard<std::mutex> lk(g_mx); return g_scan.empty() ? 0x14u : 0x15u; }
+#ifdef RG35XX
+    case 0x201: return joy_in();
+#else
     case 0x201: return 0xF0;   // puerto de juegos sin joystick: ejes a 0 (nunca «cargando»), botones sin pulsar
+#endif
     }
     plog_once("in" + std::to_string(port), "DOS: lectura del puerto 0x%x sin emular (f_%x)", port, cur_fn);
     return 0xFF;
@@ -325,12 +438,21 @@ void port_out(u32 port, u32 v, u32 size) {
         static bool alto = false;
         static u32 bajo = 0;
         if (!alto) bajo = v;
-        else { u32 d = bajo | (v << 8); g_pit_div = d ? d : 65536; plog("8253: temporizador a %.1f Hz", 1193182.0 / g_pit_div); }
+        else { u32 d = bajo | (v << 8); g_pit_div = d ? d : 65536; /*plog("8253: temporizador a %.1f Hz", 1193182.0 / g_pit_div);*/ }
         alto = !alto;
         return;
     }
     case 0x61: return;   // altavoz
+#ifdef RG35XX
+    case 0x201:   // disparo del joystick: los ejes empiezan a contar
+        g_joy_lect = 0;
+        TRAZA(g_st_joy++;)
+        g_joy_centro = g_joy_calib > 0;
+        if (g_joy_calib) g_joy_calib--;
+        return;
+#else
     case 0x201: return;  // disparo del joystick: no hay
+#endif
     }
     plog_once("out" + std::to_string(port), "DOS: escritura en el puerto 0x%x sin emular (f_%x)", port, cur_fn);
 }
@@ -389,9 +511,9 @@ void int16();
 
 void int21() {
     switch (AH()) {
-    case 0x02: std::fputc((int)DL(), stderr); return;
-    case 0x06: if (DL() != 0xFF) { std::fputc((int)DL(), stderr); return; } ZF = 1; setAL(0); return;
-    case 0x09: { std::string s; for (u32 p = lin_ds(edx); rd8(p) != '$' && s.size() < 1000; p++) s += (char)rd8(p); plog("DOS: %s", s.c_str()); return; }
+    case 0x02: TRAZA(std::fputc((int)DL(), stderr);) return;   // (RG35XX: el texto del juego en la consola, fuera)
+    case 0x06: if (DL() != 0xFF) { TRAZA(std::fputc((int)DL(), stderr);) return; } ZF = 1; setAL(0); return;
+    case 0x09: { TRAZA(std::string s; for (u32 p = lin_ds(edx); rd8(p) != '$' && s.size() < 1000; p++) s += (char)rd8(p); plog("DOS: %s", s.c_str());) return; }
     case 0x01: case 0x07: case 0x08: {   // leer una tecla (espera), como int 16h AH=0
         u32 ax = eax;
         eax = (eax & 0xFFFF00FFu);   // AH=0
@@ -447,9 +569,15 @@ void int21() {
         int fl = crea ? (O_RDWR | O_CREAT | (AH() == 0x5B ? O_EXCL : O_TRUNC)) : ((AL() & 3) == 0 ? O_RDONLY : (AL() & 3) == 1 ? O_WRONLY : O_RDWR);
         int fd = ::open(p.c_str(), fl | O_BINARY, 0644);
         if (fd < 0) { err(errno == ENOENT ? 2 : 5); return; }
+#ifdef RG35XX
+        if (crea) vfs_creado(w);
+#endif
         u32 h = 5;
         while (g_fich.count(h)) h++;
         g_fich[h] = {fd, w};
+#ifdef RG35XX
+        if (crea) g_ult_escritura = ticks_ms();
+#endif
         setAX(h);
         ok();
         return;
@@ -469,7 +597,10 @@ void int21() {
     }
     case 0x40: {
         u32 src = lin_ds(edx), n = ecx;
-        if (BX() == 1 || BX() == 2) { std::string s; for (u32 i = 0; i < n && i < 2000; i++) s += (char)rd8(src + i); std::fputs(s.c_str(), stderr); eax = n; ok(); return; }
+        if (BX() == 1 || BX() == 2) { TRAZA(std::string s; for (u32 i = 0; i < n && i < 2000; i++) s += (char)rd8(src + i); std::fputs(s.c_str(), stderr);) eax = n; ok(); return; }
+#ifdef RG35XX
+        g_ult_escritura = ticks_ms();
+#endif
         auto it = g_fich.find(BX());
         if (it == g_fich.end()) { err(6); return; }
         if (n == 0) { off_t pos = lseek(it->second.fd, 0, SEEK_CUR); if (ftruncate(it->second.fd, pos)) {} eax = 0; ok(); return; }
@@ -480,7 +611,11 @@ void int21() {
         ok();
         return;
     }
+#ifdef RG35XX
+    case 0x41: { if (vfs_borrar(dos_str(lin_ds(edx)))) ok(); else err(2); return; }
+#else
     case 0x41: { std::string p = host_path_w(dos_str(lin_ds(edx))); if (::unlink(p.c_str())) err(2); else ok(); return; }
+#endif
     case 0x42: {
         auto it = g_fich.find(BX());
         if (it == g_fich.end()) { err(6); return; }
@@ -529,6 +664,9 @@ void int21() {
                 std::string n = e->d_name;
                 if (n == "." || n == ".." || n[0] == '.') continue;
                 if (!comodin(mask, n)) continue;
+#ifdef RG35XX
+                if (vfs_oculto(hd, n)) continue;   // borrado de una capa de abajo
+#endif
                 std::string up = n;
                 for (auto &ch : up) ch = (char)std::toupper((unsigned char)ch);
                 if (!vistos.insert(up).second) continue;
@@ -642,9 +780,15 @@ void int31() {
     case 0x0500: {   // información de memoria libre (es:edi, 48 bytes)
         u32 p = lin_es(edi);
         for (int i = 0; i < 12; i++) wr32(p + 4 * i, 0xFFFFFFFFu);
+#ifdef RG35XX   // MEM de 64 MB: lo que cabe en el montículo (plat.h)
+        wr32(p, 48u << 20);
+        wr32(p + 4, 12288);
+        wr32(p + 8, 12288);
+#else
         wr32(p, 256u << 20);
         wr32(p + 4, 65536);
         wr32(p + 8, 65536);
+#endif
         ok();
         return;
     }
@@ -720,7 +864,23 @@ void int16() {
             irq_servir();
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
             continue;
-        case 0x01: case 0x11: ZF = !hay; if (hay) setAX(k); return;
+        case 0x01: case 0x11:
+            TRAZA(g_st_tecla++;)
+#ifdef RG35XX   // ¿hay tecla? Un menú quieto pregunta sin parar: tras cuatro preguntas vacías seguidas, cada pregunta
+                // espera a la siguiente IRQ (tick o entrada; esperar_irq) y el bucle del juego da una vuelta por tick
+            {
+                static u32 seguidas = 0;
+                if (hay) seguidas = 0;
+                else if (++seguidas >= 4) {
+                    seguidas = 3;
+                    esperar_irq();
+                    std::lock_guard<std::mutex> lk(g_mx);
+                    hay = !g_bios_keys.empty();
+                    if (hay) { k = g_bios_keys.front(); seguidas = 0; }
+                }
+            }
+#endif
+            ZF = !hay; if (hay) setAX(k); return;
         case 0x02: case 0x12: setAL(g_shift); return;
         default: return;
         }
@@ -734,7 +894,7 @@ void int33() {
     case 0x00: setAX(0xFFFF); setBX(2); r.visible = -1; r.cb = {}; g_ev_raton.clear(); r.ex = r.ey = 0; return;
     case 0x01: r.visible = std::min(0, r.visible + 1); display().cursor_visible = r.visible >= 0; return;
     case 0x02: r.visible--; display().cursor_visible = false; return;
-    case 0x03: setBX((u32)r.botones); setCX((u32)r.x); setDX((u32)r.y); return;
+    case 0x03: TRAZA(g_st_raton++;) setBX((u32)r.botones); setCX((u32)r.x); setDX((u32)r.y); return;
     case 0x04: r.x = std::max(r.minx, std::min(r.maxx, (int)(i16)CX())); r.y = std::max(r.miny, std::min(r.maxy, (int)(i16)DX())); return;
     case 0x05: case 0x06: {
         int b = std::min(2u, BX());

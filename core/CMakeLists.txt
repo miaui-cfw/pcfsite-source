@@ -17,6 +17,14 @@ if(PCF_JUEGO STREQUAL "pcf7")
 else()
   set(PCF7_BUILD "${CMAKE_SOURCE_DIR}/build/${PCF_JUEGO}")
 endif()
+# RG35XX (consola de 32 bits con MinUI, ../../pcf4-rg35xx): el C ligero de build/<id>-rg35xx (PCF7_RG35XX=1
+# recomp/build.py), SDL2 + GLES2 con platform/rg35xx/host.cpp en lugar de main.cpp, solo lo que usan los juegos de DOS
+option(RG35XX "compilar para la RG35XX (toolchain de ../../pcf4-rg35xx)" OFF)
+set(RG35XX_GEN_OPT "-O2" CACHE STRING "optimización del C traducido en la RG35XX")
+option(RG35XX_TRAZA "RG35XX: compilación de prueba (registro, PCF7_STATS, PCF7_SCRIPT…; sin ella no hay nada de eso)" OFF)
+if(RG35XX)
+  set(PCF7_BUILD "${CMAKE_SOURCE_DIR}/build/${PCF_JUEGO}-rg35xx")
+endif()
 # juegos de MS-DOS («dos»: true en juego.json): VGA, interrupciones y puertos (platform/src/dos.cpp, vga.cpp)
 file(READ "${CMAKE_SOURCE_DIR}/juegos/${PCF_JUEGO}/juego.json" PCF_JUEGO_JSON)
 string(JSON PCF_JUEGO_DOS ERROR_VARIABLE _sin_dos GET "${PCF_JUEGO_JSON}" dos)
@@ -28,6 +36,11 @@ if(NOT EXISTS "${PCF7_BUILD}/gen/funcs.h")
 endif()
 
 file(GLOB PLATFORM_SRC CONFIGURE_DEPENDS platform/src/*.cpp platform/src/*.c)
+if(RG35XX)
+  # fuera lo que usa SDL3 (vídeo, DirectSound/DirectMusic de los juegos de Windows) y el anfitrión de escritorio
+  list(FILTER PLATFORM_SRC EXCLUDE REGEX "/(main|dsound|dmusic|video|web|compat_win)\\.cpp$")
+  list(APPEND PLATFORM_SRC platform/rg35xx/host.cpp platform/rg35xx/menus.cpp platform/rg35xx/sin_sdl3.cpp)
+endif()
 
 # Versión para el navegador (emcmake cmake -B build/web): Emscripten + su SDL3, hilos (Web Workers con
 # SharedArrayBuffer: la página necesita COOP/COEP), longjmp de WebAssembly y llamadas de cola. Ver web/README.md.
@@ -39,6 +52,11 @@ if(EMSCRIPTEN)
     -sWASMFS --js-library=${CMAKE_SOURCE_DIR}/web/libwasmfs_fetch.js -sFORCE_FILESYSTEM=1 -sINITIAL_MEMORY=2048MB -sALLOW_MEMORY_GROWTH=0
     -sPTHREAD_POOL_SIZE=8 -sSTACK_SIZE=8MB -sDEFAULT_PTHREAD_STACK_SIZE=4MB
     -sEXPORTED_RUNTIME_METHODS=ccall -sEXPORTED_FUNCTIONS=_main,_pcf7_volcado,_pcf7_mem ${PCF7_WEB_DEBUG} -sENVIRONMENT=web,worker -sEXIT_RUNTIME=0)
+  add_library(SDL3::SDL3 ALIAS pcf7_sdl)
+elseif(RG35XX)
+  add_library(pcf7_sdl INTERFACE)
+  target_include_directories(pcf7_sdl INTERFACE "${CMAKE_SYSROOT}/usr/include/SDL2")
+  target_link_libraries(pcf7_sdl INTERFACE SDL2 GLESv2 pthread)
   add_library(SDL3::SDL3 ALIAS pcf7_sdl)
 else()
   find_package(SDL3 REQUIRED CONFIG)
@@ -62,6 +80,10 @@ function(pcf7_program exe gendir)
   target_include_directories(${exe}_gen PRIVATE platform/include "${gendir}")
   target_compile_options(${exe}_gen PRIVATE -O1 -fno-inline -fno-inline-functions -fno-strict-aliasing
                          -fwrapv -w -g0)
+  if(RG35XX)   # (el último -O manda)
+    separate_arguments(_gen_opt UNIX_COMMAND "${RG35XX_GEN_OPT}")
+    target_compile_options(${exe}_gen PRIVATE ${_gen_opt})
+  endif()
   if(CMAKE_C_COMPILER_ID MATCHES "Clang")   # (GCC no tiene ese límite de anidamiento)
     target_compile_options(${exe}_gen PRIVATE -fbracket-depth=4096)
   endif()
@@ -87,6 +109,13 @@ function(pcf7_program exe gendir)
   target_include_directories(${exe} PRIVATE platform/include platform/src "${gendir}")
   target_compile_options(${exe} PRIVATE -Wall -Wno-unused-function)
   target_link_libraries(${exe} PRIVATE SDL3::SDL3)
+  if(RG35XX)   # lo que no usan los juegos de DOS (GDI, DirectX, COM…) se queda fuera del ejecutable
+    target_compile_options(${exe} PRIVATE -ffunction-sections -fdata-sections -Wno-psabi)
+    if(RG35XX_TRAZA)
+      target_compile_definitions(${exe} PRIVATE RG35XX_TRAZA=1)
+    endif()
+    target_link_options(${exe} PRIVATE -Wl,--gc-sections)
+  endif()
 endfunction()
 
 pcf7_program(${PCF_JUEGO} "${PCF7_BUILD}/gen")

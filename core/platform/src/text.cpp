@@ -3,7 +3,11 @@
 // Windows 98 (sin suavizado). Las fuentes van en platform/fonts y se copian junto al ejecutable.
 #include "text.h"
 
+#ifdef RG35XX
+#include <SDL.h>
+#else
 #include <SDL3/SDL.h>
+#endif
 
 #include <cmath>
 #include <fstream>

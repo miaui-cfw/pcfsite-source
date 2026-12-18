@@ -17,6 +17,10 @@ std::jmp_buf g_exit_jb;
 u32 g_exit_code = 0;
 }
 
+// El programa ha terminado por su cuenta (int 21h/4Ch, ExitProcess), no por un fallo: su código no dice nada a quien
+// lo lanzó (PC Fútbol 4 deja un 3 al salir y ningún .BAT lo mira). El lanzador de la consola devuelve entonces 0.
+bool g_salida_programa = false;
+
 void process_exit(u32 code) {
     g_exit_code = code;
     std::longjmp(g_exit_jb, 1);

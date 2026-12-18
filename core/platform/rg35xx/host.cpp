@@ -49,6 +49,7 @@ std::string dos_siguiente();        // dos.cpp
 u32 ticks_ms();                     // kernel32.cpp
 void dos_joystick(u32 estado);      // dos.cpp
 extern std::string g_imagen_error;  // imagen.cpp
+extern bool g_salida_programa;      // loader.cpp
 
 namespace {
 
@@ -627,5 +628,8 @@ int main(int argc, char **argv) {
     SDL_DestroyWindow(g_win);
     SDL_Quit();
     if (!sig.empty()) exec_programa(sig);
-    std::_Exit(g_quit ? 0 : g_rc);
+    // MiaUI enseña una ventana de error con cualquier código distinto de 0: 0 si el juego ha terminado él solo (su
+    // propio código, el 3 de PC Fútbol, no significa nada) o por SIGTERM; el de run_game solo si ha fallado (sin
+    // datos, un DllMain, FatalAppExit). Un fallo grave sale por on_fault con su señal.
+    std::_Exit(g_quit || g_salida_programa ? 0 : g_rc);
 }

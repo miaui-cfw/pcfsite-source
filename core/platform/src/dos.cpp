@@ -649,7 +649,7 @@ void int21() {
     }
     case 0x49: ok(); return;
     case 0x4A: ok(); return;
-    case 0x4C: plog("DOS: fin del programa (código %u)", AL()); process_exit(AL()); return;
+    case 0x4C: plog("DOS: fin del programa (código %u)", AL()); g_salida_programa = true; process_exit(AL()); return;
     case 0x4E: {
         std::string pat = dos_str(lin_ds(edx));
         size_t bs = pat.find_last_of("\\:");

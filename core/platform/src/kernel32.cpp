@@ -213,6 +213,7 @@ STUB(ext_kernel32_dll_GetCurrentThread) { RET(0xFFFFFFFEu, 0); }
 STUB(ext_kernel32_dll_GetCurrentProcessId) { RET(0x1000, 0); }
 STUB(ext_kernel32_dll_ExitProcess) {
     if (thread_is_process()) { plog("ExitProcess(%u) de un programa en un hilo: termina el hilo", arg(0)); thread_exit(arg(0)); }
+    g_salida_programa = true;
     process_exit(arg(0));
 }
 STUB(ext_kernel32_dll_TerminateProcess) { process_exit(arg(1)); }

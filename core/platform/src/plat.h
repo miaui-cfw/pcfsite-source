@@ -106,3 +106,4 @@ extern std::string g_guest_args;         // argumentos de la línea de órdenes 
 
 // Fin del proceso (ExitProcess): vuelve al bucle del host
 [[noreturn]] void process_exit(u32 code);
+extern bool g_salida_programa;   // loader.cpp: el programa ha terminado por su cuenta (4Ch, ExitProcess)
